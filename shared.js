@@ -83,11 +83,13 @@ const SFM = (function () {
     const sb = window.SolitaireDB && window.SolitaireDB.sb;
     if (!sb) throw new Error("Not connected — supabase-config.js / auth-guard.js not loaded.");
 
+    // Some rows were saved with lead_id = NULL (only loan_app_no "LN-<id>" and
+    // data.__leadId are set), so match on any of the three and pick the newest.
     const { data: rows, error } = await sb
       .from("evaluation_reports")
       .select("*")
-      .eq("lead_id", leadId)
       .eq("report_type", reportType)
+      .or(`lead_id.eq.${leadId},loan_app_no.eq.LN-${leadId}`)
       .order("version", { ascending: false })
       .order("submitted_at", { ascending: false, nullsFirst: false })
       .limit(1);
@@ -183,11 +185,18 @@ const SFM = (function () {
      resolves to nothing — keeps generated reports free of empty "—" rows
      for fields a particular officer didn't fill in. Pass skipEmpty:false
      to force a row to always show (e.g. mandatory fields). */
+  function displayValue(v) {
+    if (typeof v === "boolean") return v ? "Yes" : "No";
+    if (Array.isArray(v)) return v.map(displayValue).join("; ");
+    if (v && typeof v === "object") return Object.values(v).filter(x => x !== "" && x != null).join(", ");
+    return v;
+  }
+
   function fieldRows(data, defs) {
     return defs.map(([label, ...keys]) => {
       const v = pick(data, ...keys);
       if (v === "") return "";
-      return row(label, esc(v));
+      return row(label, esc(displayValue(v)));
     }).join("");
   }
 
@@ -584,6 +593,57 @@ const SFM = (function () {
     </div>`;
   }
 
+
+  /* ---------------------------------------------------------------------
+     DISBURSEMENT — post-sanction data lives in leads.post_sanction (jsonb):
+       disbursements: [{ amount, date, by }], disbursementClosed: { by, date },
+       accepted / letter: { by, date }
+     Falls back to nothing (status "Not disbursed") if the lead has none.
+     --------------------------------------------------------------------- */
+  function disbursementInfo(lead, sanction) {
+    const ps = (lead && lead.post_sanction) || {};
+    const list = Array.isArray(ps.disbursements) ? ps.disbursements : [];
+    const releases = list
+      .filter(r => r && Number(r.amount) > 0)
+      .map((r, i) => ({ no: i + 1, amount: Number(r.amount), date: r.date || null, by: r.by || "" }));
+    const total = releases.reduce((sum, r) => sum + r.amount, 0);
+    const amount = Number((sanction && sanction.sanction_amount) || (lead && (lead.credit_loan_amount || lead.loan_amount)) || 0) || 0;
+    const closed = !!ps.disbursementClosed;
+    let status = "Not disbursed";
+    if (releases.length) status = closed || (amount && total >= amount) ? "Fully disbursed" : "Partly disbursed";
+    return { status, releases, total, amount, balance: amount ? Math.max(amount - total, 0) : 0, closed };
+  }
+
+  function disbursementSectionHTML(info) {
+    if (!info || !info.releases.length) return "";
+    const rows = info.releases.map(r => `
+      <tr>
+        <td style="border:1px solid #ddd; padding:6px 10px;">${r.no}</td>
+        <td style="border:1px solid #ddd; padding:6px 10px;">${fmtDMY(r.date)}</td>
+        <td style="border:1px solid #ddd; padding:6px 10px; text-align:right;">${formatINR(r.amount)}</td>
+      </tr>`).join("");
+    return `
+      <div style="font-family:Cambria, Georgia, serif; font-weight:bold; color:#C9A227; font-size:15px; margin-bottom:4px;">Disbursement Statement</div>
+      <div style="border-bottom:1px solid #C4A672; margin-bottom:10px;"></div>
+      <table style="width:100%; border-collapse:collapse; font-size:12px; margin-bottom:8px;">
+        <tr style="background:#F5EFDD;">
+          <th style="border:1px solid #ddd; padding:6px 10px; text-align:left; width:14%;">Release</th>
+          <th style="border:1px solid #ddd; padding:6px 10px; text-align:left;">Date</th>
+          <th style="border:1px solid #ddd; padding:6px 10px; text-align:right;">Amount</th>
+        </tr>
+        ${rows}
+        <tr>
+          <td colspan="2" style="border:1px solid #ddd; padding:6px 10px; font-weight:bold;">Total Disbursed</td>
+          <td style="border:1px solid #ddd; padding:6px 10px; text-align:right; font-weight:bold;">${formatINR(info.total)}</td>
+        </tr>
+        ${info.amount ? `<tr>
+          <td colspan="2" style="border:1px solid #ddd; padding:6px 10px; font-weight:bold;">Balance to Disburse</td>
+          <td style="border:1px solid #ddd; padding:6px 10px; text-align:right;">${formatINR(info.balance)}</td>
+        </tr>` : ""}
+      </table>
+      <div style="font-size:11.5px; margin-bottom:16px;">Status: <b>${esc(info.status)}</b></div>`;
+  }
+
   function row(k, v) {
     return `<tr>
       <td style="background:#F5EFDD; border:1px solid #ddd; padding:6px 10px; width:38%; font-weight:bold;">${esc(k)}</td>
@@ -610,6 +670,6 @@ const SFM = (function () {
     parseLeadId, lnLabel, fetchLeadBundle, fetchEvaluationReport, esc, formatINR, amountInWords,
     todayDMY, fmtDMY, borrowerAddress, collateralAddress, pick, dv, fieldRows, verifyChecklistRows,
     exportHTMLToPDF, exportHTMLToPDFPaged, letterheadOpen, letterheadClose, letterheadHeader, letterheadFooter, row,
-    sendDocumentToClient, describeSendResults,
+    sendDocumentToClient, describeSendResults, disbursementInfo, disbursementSectionHTML, displayValue,
   };
 })();
